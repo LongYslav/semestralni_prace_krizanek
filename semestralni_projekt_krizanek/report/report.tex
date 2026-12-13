@@ -1,0 +1,157 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[czech]{babel}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{float}
+
+% Zástupné hodnoty: po spuštění notebooku nahraďte \tbd{} skutečnými čísly
+\newcommand{\tbd}[1][XX]{\textbf{\textcolor{red}{#1}}}
+% Obrázek se vloží, pokud soubor existuje (uložte grafy z Colabu do složky figures/)
+\newcommand{\fig}[3]{\IfFileExists{figures/#1}{\includegraphics[width=#2\linewidth]{figures/#1}}{\fbox{\parbox{#2\linewidth}{\centering\tbd[chybí obrázek \detokenize{figures/#1}]}}}\par\small #3}
+
+\title{Long-tailed klasifikace obrázků na CIFAR-100-LT:\\ srovnání vlastní CNN, předtrénovaného modelu\\ a metod pro nevyváženost tříd}
+\author{Ondřej Křižánek\\ Semestrální projekt -- Deep Learning}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Zkoumáme, jak si neuronové sítě poradí s výrazně nevyváženými třídami na datasetu CIFAR-100-LT (poměr nejpočetnější a nejméně početné třídy 100:1). Porovnáváme majoritní baseline, vlastní konvoluční síť trénovanou od nuly (model A) a předtrénovaný ResNet-50 s lineární hlavou (model B). Ve dvou experimentech ověřujeme (1) vliv ztrátové funkce (cross-entropy, vážená cross-entropy, logit adjustment) a (2) vliv self-supervised předtrénování (SimCLR). Výsledky uvádíme pro všechny třídy i zvlášť pro skupiny many/medium/few-shot tříd, jako průměr přes tři seedy. Vážená cross-entropy a zejména logit adjustment výrazně zvýšily přesnost na few-shot třídách (logit adjustment o 15,5 p.b. u modelu A a o 19,7 p.b. u modelu B) za cenu poklesu na many-shot třídách o 4,5 až 7,4 p.b.; předtrénovaný ResNet-50 překonal vlastní CNN o 24 p.b. accuracy. Self-supervised předtrénování (SimCLR) na malém datasetu hypotézu nepotvrdilo.
+\end{abstract}
+
+\section{Formulace úlohy}
+Máme trénovací data $\mathcal{D}=\{(x_i,y_i)\}_{i=1}^n$, kde $x_i\in[0,1]^{3\times32\times32}$ je obrázek a $y_i\in\{1,\dots,K\}$ jeho třída, $K=100$. Počet trénovacích vzorků třídy $c$ označíme $n_c$. Rozdělení tříd v trénovacích datech je silně nevyvážené, testovací rozdělení je rovnoměrné ($100$ vzorků na třídu), takže jde o distribuční posun mezi trénováním a testem.
+
+Model $f_\theta:\mathbb{R}^{3\times32\times32}\to\mathbb{R}^K$ vrací logity $z=f_\theta(x)$ a pravděpodobnosti
+\begin{equation}
+p_\theta(y=c\mid x)=\frac{\exp(z_c)}{\sum_{k=1}^{K}\exp(z_k)}.
+\end{equation}
+Parametry hledáme minimalizací empirického rizika
+\begin{equation}
+\min_\theta\; L(\theta)=\frac{1}{n}\sum_{i=1}^{n}\ell\big(f_\theta(x_i),y_i\big)
+\end{equation}
+pomocí optimalizátoru AdamW \cite{adamw} nebo SGD s Nesterovovým momentem; používá se plánovač learning rate OneCycle \cite{onecycle}. Predikce je $\hat y=\arg\max_c z_c$.
+
+\paragraph{Ztrátové funkce.}
+\begin{align}
+\ell_{CE}(z,y)&=-\log p_\theta(y\mid x),\\
+\ell_{W}(z,y)&=-w_y\log p_\theta(y\mid x),\qquad w_c=\frac{n_c^{-1/2}}{\frac1K\sum_{k}n_k^{-1/2}},\\
+\ell_{LA}(z,y)&=-\log\frac{\exp(z_y+\tau\log\pi_y)}{\sum_{c}\exp(z_c+\tau\log\pi_c)},\qquad \pi_c=\frac{n_c}{n},\ \tau=1.
+\end{align}
+Vážená CE zvyšuje váhu vzácných tříd (inverzní odmocnina četnosti; plná inverzní četnost by při poměru 100:1 byla příliš nestabilní). Logit adjustment \cite{menon} při učení přičítá k logitům logaritmus apriorní pravděpodobnosti třídy; při predikci se používají původní logity $z$.
+
+\paragraph{SimCLR.} Pro dvě náhodné augmentace $\tilde x_i,\tilde x_j$ téhož obrázku s projekcemi $z_i,z_j$ se minimalizuje
+\begin{equation}
+\ell_{i,j}=-\log\frac{\exp(\mathrm{sim}(z_i,z_j)/\tau)}{\sum_{k\ne i}\exp(\mathrm{sim}(z_i,z_k)/\tau)},\qquad \mathrm{sim}(u,v)=\frac{u^\top v}{\|u\|\|v\|},
+\end{equation}
+kde $\tau=0{,}5$ a součet běží přes všechny ostatní pohledy v dávce \cite{simclr}. Labely se nepoužívají.
+
+\paragraph{Metriky.} Pro třídu $c$ je $\mathrm{Recall}_c=\frac{TP_c}{TP_c+FN_c}$ a $F1_c=\frac{2P_cR_c}{P_c+R_c}$. Uvádíme accuracy, macro-F1 $=\frac1K\sum_cF1_c$ a průměrný recall zvlášť pro skupiny tříd \emph{many} ($n_c>100$), \emph{medium} ($20\le n_c\le100$) a \emph{few} ($n_c<20$). Protože je test vyvážený, accuracy je zároveň balanced accuracy.
+
+\section{Data a baseline}
+\paragraph{Konstrukce CIFAR-100-LT.} Datasetem je CIFAR-100 \cite{cifar} (obrázky $32\times32$, 100 tříd, 500 trénovacích a 100 testovacích obrázků na třídu). Long-tailed variantu jsme vytvořili stejným postupem jako standardní benchmark \cite{ldam}: počet trénovacích obrázků třídy $c$ je
+\begin{equation}
+n_c=\Big\lfloor 500\cdot\rho^{-c/(K-1)}\Big\rfloor,\qquad \rho=100,\ c=0,\dots,K-1,
+\end{equation}
+tedy exponenciální úbytek z $500$ na $5$ obrázků (celkem $10\,827$ trénovacích obrázků). Z každé třídy jsme nejprve náhodně odložili $20$ obrázků pro vyváženou validační množinu a teprve ze zbylých vybrali $n_c$ trénovacích, takže se train a val nepřekrývají. Kvůli tomu má třída 0 jen $480$ místo $500$ obrázků. Validační množina má $2\,000$ obrázků. Test je původní vyvážená testovací množina ($10\,000$ obrázků) a nepoužívá se k výběru modelu ani k ladění. Skupiny: many $35$ tříd, medium $35$ tříd, few $30$ tříd.
+
+\begin{figure}[H]\centering
+\fig{fig_counts.png}{0.75}{Obrázek 1: Počet trénovacích obrázků na třídu (many/medium/few).}
+\end{figure}
+
+\paragraph{Omezení dat.} Silná nevyváženost, nízké rozlišení, mnoho vizuálně podobných tříd, few-shot třídy mají jen 5--19 příkladů, validační množina má jen 20 obrázků na třídu (šum v metrikách vzácných tříd), distribuční posun mezi nevyváženým trénováním a vyváženým testem. Data leakage jsme předešli rozdělením před jakýmkoli učením a pevnou normalizací bez statistik z val/test.
+
+\paragraph{Baseline.} Majoritní třída (vždy predikuje nejčastější třídu): accuracy $1\,\%$, na few-shot třídách $0\,\%$.
+
+\section{Modely}
+\paragraph{Model A (vlastní CNN).} Tři bloky Conv$3{\times}3$--BatchNorm \cite{bn}--ReLU--MaxPool$2$ se šířkami $w,2w,4w$, global average pooling, dropout a lineární vrstva $4w\to100$. Volba: pro obrázky $32\times32$ stačí malá hloubka, BatchNorm stabilizuje učení, GAP místo velké plně propojené vrstvy snižuje počet parametrů a riziko přeučení. Šířka $w\in\{32,64,96\}$ a dropout se ladí. Trénuje se od náhodné inicializace s augmentací (náhodný výřez a překlopení). Po ladění vyšla šířka $w=96$ a dropout $0{,}03$; model má $871\,876$ parametrů.
+
+\paragraph{Model B (předtrénovaný).} ResNet-50 \cite{resnet} z knihovny \texttt{torchvision} s vahami \texttt{IMAGENET1K\_V2} (předtrénování na ImageNetu \cite{imagenet}). Encoder je zamrzlý, obrázky se zvětšují na $128\times128$ a z encoderu se získá $2048$-rozměrný vektor příznaků. Trénuje se pouze hlava BatchNorm (bez afinních parametrů)--Dropout--Linear($2048\to100$) (linear probe): $204\,900$ trénovaných z celkových $23\,712\,932$ parametrů. 
+
+\section{Trénování a hledání hyperparametrů}
+Implementace v PyTorch \cite{pytorch}, trénování na GPU NVIDIA Tesla T4 (Google Colab). V každé epoše se model vyhodnotí na validační množině a ukládá se checkpoint s nejlepším validačním macro-F1. Hyperparametry jsme hledali pomocí Optuny \cite{optuna} (algoritmus TPE): optimizer $\in\{$AdamW, SGD$\}$, learning rate (logaritmicky, zvlášť pro každý optimizer), weight decay ($10^{-6}$--$10^{-2}$), batch size $\in\{64,128,256\}$, dropout ($0$--$0{,}5$) a u A i šířka sítě. Pro každý model $15$ pokusů po $15$ epochách, cíl: validační macro-F1. Nalezené hodnoty: A: AdamW, learning rate $4{,}15\cdot10^{-3}$, weight decay $2{,}81\cdot10^{-4}$, batch $128$, šířka $96$, dropout $0{,}03$ (validační macro-F1 při hledání $0{,}204$); B: SGD, learning rate $0{,}0403$, weight decay $1{,}56\cdot10^{-5}$, batch $128$, dropout $0{,}006$ (validační macro-F1 $0{,}555$). Hodnota u A je nižší než při finálním trénování ($0{,}284$), protože hledání běželo jen $15$ epoch místo $40$. Finální běhy: $40$ epoch, $3$ seedy ($0,1,2$). Hyperparametry nalezené s CE byly použity i pro ostatní ztráty, aby se měnila jen ztráta; lineární hlava nad SimCLR encoderem používá hyperparametry modelu B.
+
+\section{Experimenty}
+\paragraph{Experiment 1: metody pro nevyváženost.} \emph{Hypotéza:} CE se naučí hlavně časté třídy; vážená CE a zejména logit adjustment zvýší přesnost na few-shot třídách a macro-F1 za cenu mírného poklesu na many-shot třídách. \emph{Podmínky:} stejná data, architektura, hyperparametry, počet epoch a seedy; mění se pouze ztráta; testováno u A i B.
+
+\paragraph{Experiment 2: self-supervised předtrénování.} \emph{Hypotéza:} reprezentace naučená bez labelů (SimCLR) není ovlivněna nevyvážením labelů, takže mezera mezi přesností na many a few-shot třídách bude menší než u supervised modelu A. Encoder má stejnou architekturu jako A, předtrénuje se $100$ epoch na trénovacích obrázcích bez labelů a následně se trénuje lineární hlava (linear probe). Kontrola: stejný encoder s náhodnými vahami. SimCLR byl předtrénován jednou (seed $0$), hyperparametry SimCLR nebyly laděny; $3$ seedy se týkají pouze lineární hlavy. Předtrénování trvalo $414$ s a NT-Xent loss klesla z $5{,}41$ na $4{,}60$.
+
+\section{Výsledky}
+Všechny hodnoty jsou průměr $\pm$ směrodatná odchylka přes $3$ seedy (testovací množina). Pozn.: směrodatná odchylka ze tří běhů je jen orientační odhad variability.
+
+\begin{table}[H]\centering\scriptsize\setlength{\tabcolsep}{3pt}
+\caption{Hlavní výsledky na testovací množině (podíl 0--1; Gap = Many $-$ Few).}
+\begin{tabular}{lcccccc}
+\toprule
+Konfigurace & Acc & Macro-F1 & Many & Medium & Few & Gap\\
+\midrule
+Baseline (majorita) & 0.010 & 0.000 & 0.029 & 0.000 & 0.000 & 0.029\\
+A, CE & 0.334 $\pm$ 0.002 & 0.291 $\pm$ 0.001 & 0.603 $\pm$ 0.004 & 0.296 $\pm$ 0.004 & 0.064 $\pm$ 0.003 & 0.539 $\pm$ 0.007\\
+A, vážená CE & 0.340 $\pm$ 0.003 & 0.305 $\pm$ 0.002 & 0.572 $\pm$ 0.008 & 0.328 $\pm$ 0.002 & 0.084 $\pm$ 0.002 & 0.488 $\pm$ 0.009\\
+A, logit adjustment & 0.387 $\pm$ 0.005 & 0.374 $\pm$ 0.004 & 0.529 $\pm$ 0.005 & 0.390 $\pm$ 0.002 & 0.219 $\pm$ 0.008 & 0.310 $\pm$ 0.005\\
+B, CE & 0.576 $\pm$ 0.003 & 0.557 $\pm$ 0.004 & 0.798 $\pm$ 0.002 & 0.583 $\pm$ 0.005 & 0.310 $\pm$ 0.008 & 0.488 $\pm$ 0.008\\
+B, vážená CE & 0.615 $\pm$ 0.001 & 0.599 $\pm$ 0.001 & 0.776 $\pm$ 0.012 & 0.631 $\pm$ 0.006 & 0.407 $\pm$ 0.022 & 0.370 $\pm$ 0.033\\
+B, logit adjustment & 0.643 $\pm$ 0.001 & 0.635 $\pm$ 0.001 & 0.753 $\pm$ 0.009 & 0.650 $\pm$ 0.009 & 0.507 $\pm$ 0.005 & 0.245 $\pm$ 0.012\\
+SSL probe (SimCLR) & 0.260 $\pm$ 0.003 & 0.209 $\pm$ 0.003 & 0.513 $\pm$ 0.004 & 0.213 $\pm$ 0.004 & 0.019 $\pm$ 0.003 & 0.493 $\pm$ 0.003\\
+Náhodný encoder + probe & 0.172 $\pm$ 0.001 & 0.129 $\pm$ 0.002 & 0.373 $\pm$ 0.001 & 0.114 $\pm$ 0.002 & 0.007 $\pm$ 0.002 & 0.367 $\pm$ 0.001\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]\centering\small
+\caption{Náročnost modelů (hardware: Tesla T4, batch 500; čas B zahrnuje 25,6 s extrakce příznaků).}
+\begin{tabular}{lcccc}
+\toprule
+Model & Parametry celkem & Trénované & Inference [ms/obr] & Čas trénování [s]\\
+\midrule
+A (CNN od nuly) & $871\,876$ & $871\,876$ & 0.065 & 106.0\\
+B (ResNet-50, linear probe) & $23\,712\,932$ & $204\,900$ & 1.136 & 30.7\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]\centering
+\fig{fig_groups.png}{0.85}{Obrázek 2: Přesnost na testu podle skupiny tříd (many/medium/few).}
+\end{figure}
+\begin{figure}[H]\centering
+\fig{fig_curves.png}{0.85}{Obrázek 3: Trénovací loss a validační macro-F1 po epochách (průměr přes seedy).}
+\end{figure}
+
+\section{Diskuze}
+\paragraph{Baseline, A a B.} Majoritní baseline dosáhla accuracy $1{,}0\,\%$ (pozná jen třídu 0). Vlastní CNN (A, CE) dosáhla $33{,}4\,\%$ a macro-F1 $0{,}291$, předtrénovaný ResNet-50 s lineární hlavou (B, CE) $57{,}6\,\%$ a $0{,}557$, tedy o $24{,}2$ p.b. accuracy a $26{,}6$ p.b. macro-F1 více. Rozdíl je mnohonásobně větší než směrodatná odchylka mezi seedy (do $0{,}5$ p.b.), takže není jen důsledkem náhody, i když tři seedy jsou jen orientační odhad variability. Je nutné zohlednit, že B využívá předtrénování na ImageNetu (přes milion obrázků) a už viděl podobné kategorie, takže jde o srovnání za velmi nerovných podmínek. Cena: B má $23{,}7$ M parametrů (z toho $0{,}2$ M trénovaných) proti $0{,}87$ M u A a inference je asi $18\times$ pomalejší ($1{,}14$ oproti $0{,}065$ ms/obrázek); trénování hlavy je ale rychlejší ($30{,}7$ s včetně extrakce příznaků proti $106$ s), protože se neprochází celá síť.
+
+\paragraph{Experiment 1.} Hypotéza se potvrdila. U modelu A zvýšil logit adjustment přesnost na few-shot třídách z $6{,}4\,\%$ na $21{,}9\,\%$ ($+15{,}5$ p.b.) a macro-F1 z $0{,}291$ na $0{,}374$ ($+8{,}3$ p.b.); přesnost na many-shot třídách klesla z $60{,}3\,\%$ na $52{,}9\,\%$ ($-7{,}4$ p.b.), což je víc než „mírný“ pokles předpokládaný v hypotéze. U modelu B vzrostla few-shot přesnost z $31{,}0\,\%$ (CE) na $40{,}7\,\%$ (vážená CE, $+9{,}7$ p.b.) a $50{,}7\,\%$ (logit adjustment, $+19{,}7$ p.b.), macro-F1 z $0{,}557$ na $0{,}599$ a $0{,}635$, přesnost na many-shot třídách klesla z $79{,}8\,\%$ na $77{,}6\,\%$ a $75{,}3\,\%$. Vážená CE pomáhá méně než logit adjustment (u A jen $+2{,}0$ p.b. na few-shot třídách). Celková accuracy na vyváženém testu vzrostla (A: $33{,}4\to38{,}7\,\%$, B: $57{,}6\to64{,}3\,\%$), protože zisk na medium a few třídách převáží ztrátu na many třídách; mezera many$-$few se zmenšila z $0{,}539$ na $0{,}310$ (A) a z $0{,}488$ na $0{,}245$ (B). Všechny tyto rozdíly jsou řádově větší než směrodatné odchylky mezi seedy (do $2{,}2$ p.b.). Je třeba zdůraznit, že tyto metody korigují právě na vyvážený test; na testu se stejným nevyváženým rozdělením by byl efekt opačný.
+
+\paragraph{Experiment 2.} Hypotéza se nepotvrdila. SSL probe dosáhl $26{,}0\,\%$ accuracy a macro-F1 $0{,}209$ a překonal náhodný encoder ($17{,}2\,\%$; $0{,}129$) o $8{,}8$ p.b. accuracy, SimCLR se tedy něco naučilo. Je ale horší než supervised model A ($33{,}4\,\%$; $0{,}291$) a few-shot přesnost je pouze $1{,}9\,\%$ (A: $6{,}4\,\%$). Mezera many$-$few je sice nepatrně menší ($0{,}493$ oproti $0{,}539$), ale je to způsobeno hlavně nižší přesností na many-shot třídách ($51{,}3\,\%$ oproti $60{,}3\,\%$), nikoli lepším zvládnutím vzácných tříd, proto to nepovažujeme za podporu hypotézy. Možné příčiny (neověřoval jsem je): malý encoder a dataset ($10\,827$ obrázků), jen $100$ epoch s dávkou $256$ (NT-Xent loss poklesla jen z $5{,}41$ na $4{,}60$), neladěné hyperparametry SimCLR a také to, že lineární hlava byla trénována na nevyvážených labelech s běžnou CE, takže nevyváženost se do výsledku vrací ve fázi probe.
+
+\paragraph{Chyby, overfitting, posun.} Model A se výrazně přeučuje: trénovací loss klesá z asi $3{,}6$ na $0{,}5$, zatímco validační macro-F1 se v posledních epochách ustálí kolem $0{,}28$ (CE) a $0{,}36$ (logit adjustment). Lineární hlava modelu B se naučí trénovací data velmi rychle (loss blízko nule po asi $10$ epochách) a validační macro-F1 se ustálí kolem $0{,}55$ už po asi $5$ epochách, další trénování tedy nepomáhá. Validační a testovací macro-F1 se těsně shodují (např. A, CE: $0{,}284$ a $0{,}291$; B, CE: $0{,}553$ a $0{,}557$; B, logit adjustment: $0{,}646$ a $0{,}635$), takže výběr modelu na vyvážené validaci je k testu reprezentativní. Few-shot třídy zůstávají ve všech konfiguracích nejtěžší; nejlepší few-shot přesnost je $50{,}7\,\%$ (B, logit adjustment) oproti $75{,}3\,\%$ na many-shot třídách.
+
+\paragraph{Omezení.} Pouze tři seedy, které ovlivňují jen náhodnost trénování, nikoli výběr datové podmnožiny (ta je pevná, seed $0$), takže variabilita způsobená výběrem dat není zachycena. Malý prostor hyperparametrů ($15$ pokusů) a hledání na kratším rozpočtu ($15$ epoch místo $40$), hyperparametry vážené CE a logit adjustment ($\tau=1$, exponent $-1/2$) nebyly laděny, lineární hlava SSL používá hyperparametry modelu B. SimCLR bylo předtrénováno jednou. Vyvážená validace jen z $20$ obrázků na třídu, vlastní konstrukce datasetu.
+
+\section{Využití generativní AI}
+Generativní AI (Claude a Gemini) jsem použil při návrhu struktury experimentů a kódu, při vysvětlování metod a při přípravě textu. Správnost jsem ověřoval spuštěním kódu na GPU, kontrolou výsledků (např. baseline má accuracy $1\,\%$, validační a testovací metriky se shodují, počty obrázků odpovídají návrhu datasetu) a porovnáním postupů s dokumentací knihoven a původními články.
+
+\section{Závěr}
+Na CIFAR-100-LT s poměrem $100{:}1$ předtrénovaný ResNet-50 s lineární hlavou výrazně překonal vlastní CNN ($57{,}6$ oproti $33{,}4\,\%$ accuracy) za cenu víc parametrů a pomalejší inference. Nejlepší výsledek ($64{,}3\,\%$ accuracy, macro-F1 $0{,}635$, few-shot $50{,}7\,\%$) dal model B s logit adjustment, který proti CE zvýšil few-shot přesnost o $19{,}7$ p.b. na úkor $4{,}5$ p.b. na many-shot třídách. Self-supervised předtrénování SimCLR v mé konfiguraci nepomohlo a few-shot třídy skoro nerozpoznalo ($1{,}9\,\%$). Dalším krokem by bylo více seedů včetně různých podmnožin dat, ladění SimCLR (větší dávka, delší trénování), probe s logit adjustment, LDAM-DRW a fine-tuning ResNetu.
+
+\begin{thebibliography}{99}\small
+\bibitem{cifar} A.~Krizhevsky: \emph{Learning Multiple Layers of Features from Tiny Images}. Technical report, University of Toronto, 2009.
+\bibitem{ldam} K.~Cao, C.~Wei, A.~Gaidon, N.~Arechiga, T.~Ma: \emph{Learning Imbalanced Datasets with Label-Distribution-Aware Margin Loss}. NeurIPS 2019.
+\bibitem{resnet} K.~He, X.~Zhang, S.~Ren, J.~Sun: \emph{Deep Residual Learning for Image Recognition}. CVPR 2016.
+\bibitem{imagenet} J.~Deng et al.: \emph{ImageNet: A Large-Scale Hierarchical Image Database}. CVPR 2009.
+\bibitem{menon} A.~K.~Menon, S.~Jayasumana, A.~S.~Rawat, H.~Jain, A.~Veit, S.~Kumar: \emph{Long-tail Learning via Logit Adjustment}. ICLR 2021.
+\bibitem{simclr} T.~Chen, S.~Kornblith, M.~Norouzi, G.~Hinton: \emph{A Simple Framework for Contrastive Learning of Visual Representations}. ICML 2020.
+\bibitem{bn} S.~Ioffe, C.~Szegedy: \emph{Batch Normalization: Accelerating Deep Network Training by Reducing Internal Covariate Shift}. ICML 2015.
+\bibitem{adamw} I.~Loshchilov, F.~Hutter: \emph{Decoupled Weight Decay Regularization}. ICLR 2019.
+\bibitem{onecycle} L.~N.~Smith, N.~Topin: \emph{Super-Convergence: Very Fast Training of Neural Networks Using Large Learning Rates}. arXiv:1708.07120, 2017.
+\bibitem{optuna} T.~Akiba, S.~Sano, T.~Yanase, T.~Ohta, M.~Koyama: \emph{Optuna: A Next-generation Hyperparameter Optimization Framework}. KDD 2019.
+\bibitem{pytorch} A.~Paszke et al.: \emph{PyTorch: An Imperative Style, High-Performance Deep Learning Library}. NeurIPS 2019.
+\end{thebibliography}
+\end{document}
